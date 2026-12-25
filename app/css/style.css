@@ -552,6 +552,87 @@ html, body {
   border-radius: 6px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   background: #fff;
+  transition: filter 0.15s ease;
+}
+
+.scan-page-img.invert { filter: invert(0.92) hue-rotate(180deg); }
+.scan-page-img.enhance { filter: contrast(1.25) brightness(1.04); }
+.scan-page-img.invert.enhance { filter: invert(0.92) hue-rotate(180deg) contrast(1.22); }
+
+.auto-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.toc-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.toc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.toc-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.search-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 0.84rem;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.search-hit:hover {
+  background: var(--bg-hover);
+  border-color: var(--primary);
+}
+
+.bookmark-jump-btn {
+  padding: 2px 6px;
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--primary);
+  text-align: left;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.bookmark-jump-btn:hover {
+  text-decoration: underline;
+  background: transparent;
 }
 
 .toast-container {

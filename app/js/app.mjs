@@ -46,9 +46,16 @@ const state = {
   scanImporting: false,
   localScanBooks: [],
   browserScanBooks: [],
+  hasLocalServer: false,
   scanPageIdx: 0,
   scanSpread: false,
   scanZoom: 100,
+  scanInvert: false,
+  scanEnhance: false,
+  autoBusy: false,
+  autoSearchQuery: "",
+  autoSearchResults: [],
+  lastAutoSummary: null,
   // CBT UI state
   cbtSubject: "ALL",
   cbtMode: "all",
@@ -131,10 +138,12 @@ function refreshDueBadge() {
 async function fetchLocalScanBooks() {
   try {
     const resp = await fetch("./api/local-books", { cache: "no-store" });
+    state.hasLocalServer = resp.ok && resp.headers.get("X-StudyHub-Local-Server") === "1";
     if (!resp.ok) return [];
     const data = await resp.json();
     return Array.isArray(data?.books) ? data.books : [];
   } catch {
+    state.hasLocalServer = false;
     return [];
   }
 }
@@ -143,6 +152,156 @@ function getFolderBasename(folderPath) {
   const normalized = String(folderPath || "").replace(/[\\/]+$/, "");
   const parts = normalized.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || "";
+}
+
+function isImageFile(file) {
+  return Boolean(
+    (file?.type && file.type.startsWith("image/")) ||
+      /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file?.name || "")
+  );
+}
+
+async function collectImageFilesFromDirHandle(dirHandle, prefix = "") {
+  const results = [];
+  for await (const entry of dirHandle.values()) {
+    const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.kind === "file") {
+      const file = await entry.getFile();
+      if (isImageFile(file)) {
+        results.push({ file, relPath });
+      }
+    } else if (entry.kind === "directory") {
+      const nested = await collectImageFilesFromDirHandle(entry, relPath);
+      results.push(...nested);
+    }
+  }
+  return results;
+}
+
+function loadBrowserScanFiles(entries, fallbackFolderName = "") {
+  const imageEntries = (entries || []).filter((item) => isImageFile(item?.file));
+  if (imageEntries.length === 0) {
+    toast("선택한 폴더에 이미지 파일이 없습니다.", "error");
+    return false;
+  }
+
+  imageEntries.sort((a, b) =>
+    (a.relPath || a.file.name).localeCompare(b.relPath || b.file.name, undefined, {
+      numeric: true,
+      sensitivity: "base",
+    })
+  );
+
+  const firstRel = imageEntries[0].relPath || "";
+  const folderName =
+    fallbackFolderName.trim() ||
+    (firstRel.includes("/") ? firstRel.split("/")[0] : "") ||
+    state.scanImportTitle.trim() ||
+    "브라우저 스캔 교재";
+  const pagesPerChapter = Math.max(1, Math.min(500, Number(state.scanImportPerChapter) || 50));
+  const bookId = uid("browser-scan");
+  const chapters = [];
+
+  for (let i = 0; i < imageEntries.length; i += pagesPerChapter) {
+    const chunk = imageEntries.slice(i, i + pagesPerChapter);
+    const startPage = i + 1;
+    const endPage = i + chunk.length;
+    const chOrder = chapters.length + 1;
+    chapters.push({
+      id: `${bookId}-ch-${chOrder}`,
+      title: `${folderName} (p.${startPage}–${endPage})`,
+      order: chOrder,
+      startPage,
+      endPage,
+      pages: chunk.map((entry, idx) => ({
+        pageNum: startPage + idx,
+        name: entry.file.name,
+        relPath: entry.relPath || entry.file.name,
+        url: URL.createObjectURL(entry.file),
+      })),
+    });
+  }
+
+  const browserBook = {
+    id: bookId,
+    title: folderName,
+    totalPages: imageEntries.length,
+    importedAt: new Date().toISOString(),
+    isBrowserBook: true,
+    chapters,
+  };
+
+  state.browserScanBooks.push(browserBook);
+  state.data.textbooks = mergeScanBooksIntoTextbooks(
+    state.data.textbooks,
+    state.localScanBooks,
+    state.browserScanBooks
+  );
+  state.tbSubject = folderName;
+  state.selectedTbId = chapters[0]?.id || null;
+  state.scanPageIdx = 0;
+  state.showScanImportForm = false;
+  toast(`"${folderName}" (${imageEntries.length}페이지)를 브라우저에서 열었습니다.`, "success");
+  render();
+  return true;
+}
+
+async function openBrowserScanFolderPicker() {
+  if (typeof window.showDirectoryPicker === "function") {
+    try {
+      const dirHandle = await window.showDirectoryPicker({ mode: "read" });
+      const entries = await collectImageFilesFromDirHandle(dirHandle, dirHandle.name);
+      loadBrowserScanFiles(entries, dirHandle.name);
+      return;
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
+      // Fall back to webkitdirectory input if File System Access API fails
+    }
+  }
+  const input = document.getElementById("browser-scan-dir-input");
+  if (input) {
+    input.value = "";
+    input.click();
+  } else {
+    toast("이 브라우저에서는 폴더 선택을 지원하지 않습니다.", "error");
+  }
+}
+
+async function jumpToScanBookPage(scanBookId, targetPageNum) {
+  const pageNum = Number(targetPageNum);
+  if (!scanBookId || !Number.isFinite(pageNum) || pageNum < 1) return false;
+  const chapters = state.data.textbooks.filter(
+    (t) => t.isScanBook && t.scanBookId === scanBookId
+  );
+  const targetCh =
+    chapters.find((ch) => (ch.scanPages || []).some((p) => p.pageNum === pageNum)) ||
+    chapters.find((ch) => pageNum >= ch.startPage && pageNum <= ch.endPage);
+  if (!targetCh) {
+    toast(`p.${pageNum} 페이지를 찾을 수 없습니다.`, "error");
+    return false;
+  }
+  const pages = targetCh.scanPages || [];
+  const foundIdx = Math.max(
+    0,
+    pages.findIndex((p) => p.pageNum === pageNum)
+  );
+  if (state.tbSubject !== "ALL" && state.tbSubject !== targetCh.subject) {
+    state.tbSubject = targetCh.subject;
+  }
+  state.selectedTbId = targetCh.id;
+  state.scanPageIdx = foundIdx;
+  targetCh.lastPageIndex = foundIdx;
+  if (pages.length > 0) {
+    targetCh.readProgress = Math.max(
+      targetCh.readProgress || 0,
+      Math.round(((foundIdx + 1) / pages.length) * 100)
+    );
+  }
+  await saveTextbookRecord(targetCh);
+  render();
+  return true;
 }
 
 function mergeScanBooksIntoTextbooks(dbTextbooks, localScanBooks = [], browserScanBooks = []) {
@@ -173,6 +332,7 @@ function mergeScanBooksIntoTextbooks(dbTextbooks, localScanBooks = [], browserSc
         isBrowserScanBook: Boolean(book.isBrowserBook),
         scanBookId: book.id,
         scanPages: ch.pages || [],
+        bookToc: Array.isArray(book.toc) ? book.toc : [],
         startPage: ch.startPage,
         endPage: ch.endPage,
         totalBookPages: book.totalPages,
@@ -379,71 +539,91 @@ function renderTextbooks() {
       <div class="card form-grid" id="scan-import-panel">
         <h3 style="margin:0">📂 스캔 교재 폴더 추가 및 관리</h3>
 
-        <form class="form-grid" id="scan-import-form">
-          <div>
-            <strong>1. 로컬 서버 제로카피 등록</strong>
-            <span class="muted"> (serve.py 실행 시 권장 · 대용량 1,000p+ 즉시 등록)</span>
-          </div>
-          <div class="field">
-            <label for="scan-folder-input">스캔 이미지 폴더 경로</label>
-            <div class="form-row">
-              <input class="input" id="scan-folder-input" value="${escapeHtml(state.scanImportFolder)}" placeholder="예: D:\\Books\\전기기사_필기" style="flex:1" required>
-              <button class="btn" id="pick-scan-folder-btn" type="button" ${state.scanImporting ? "disabled" : ""}>📁 폴더 찾아보기</button>
-            </div>
-          </div>
-          <div class="grid-2">
-            <div class="field">
-              <label for="scan-title-input">교재 제목</label>
-              <input class="input" id="scan-title-input" value="${escapeHtml(state.scanImportTitle)}" placeholder="비워두면 폴더 이름으로 자동 설정">
+        ${
+          state.hasLocalServer
+            ? `
+          <form class="form-grid" id="scan-import-form">
+            <div>
+              <strong>1. 로컬 서버 제로카피 등록</strong>
+              <span class="muted"> (serve.py 실행 시 권장 · 대용량 1,000p+ 즉시 등록)</span>
             </div>
             <div class="field">
-              <label for="scan-per-ch-input">챕터당 페이지 수</label>
-              <input class="input" id="scan-per-ch-input" type="number" min="1" max="500" value="${Number(state.scanImportPerChapter) || 50}">
-            </div>
-          </div>
-          <div class="form-row">
-            <button class="btn btn-primary" id="submit-scan-import-btn" type="submit" ${state.scanImporting ? "disabled" : ""}>${state.scanImporting ? "등록 중..." : "스캔 교재 등록"}</button>
-          </div>
-        </form>
-
-        <hr style="border-color:var(--border);width:100%">
-
-        <div class="form-grid">
-          <div>
-            <strong>2. 브라우저 직접 폴더 열기</strong>
-            <span class="muted"> (GitHub Pages / 서버 없이 바로 보기)</span>
-          </div>
-          <div class="field">
-            <label for="browser-scan-dir-input">이미지 폴더 선택 (브라우저 메모리에서 즉시 열람)</label>
-            <input type="file" id="browser-scan-dir-input" webkitdirectory multiple accept="image/*" class="input">
-          </div>
-        </div>
-
-        <hr style="border-color:var(--border);width:100%">
-
-        <div class="form-grid">
-          <div>
-            <strong>3. 등록된 로컬 스캔 교재 관리</strong>
-            <span class="muted"> (목록에서 제거해도 디스크의 원본 이미지 파일은 삭제되지 않습니다)</span>
-          </div>
-          ${
-            state.localScanBooks.length === 0
-              ? `<div class="muted">등록된 로컬 스캔 교재가 없습니다.</div>`
-              : state.localScanBooks
-                  .map(
-                    (book) => `
-              <div class="form-row" style="justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:8px">
-                <div>
-                  <strong>${escapeHtml(book.title)}</strong>
-                  <span class="tag">${Number(book.totalPages || 0)}페이지</span>
-                </div>
-                <button class="btn btn-sm btn-danger" data-delete-scan-book="${escapeHtml(book.id)}" type="button">목록에서 제거</button>
+              <label for="scan-folder-input">스캔 이미지 폴더 경로</label>
+              <div class="form-row">
+                <input class="input" id="scan-folder-input" value="${escapeHtml(state.scanImportFolder)}" placeholder="예: D:\\Books\\전기기사_필기" style="flex:1" required>
+                <button class="btn" id="pick-scan-folder-btn" type="button" ${state.scanImporting ? "disabled" : ""}>📁 폴더 찾아보기</button>
               </div>
-            `
-                  )
-                  .join("")
-          }
-        </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="scan-title-input">교재 제목</label>
+                <input class="input" id="scan-title-input" value="${escapeHtml(state.scanImportTitle)}" placeholder="비워두면 폴더 이름으로 자동 설정">
+              </div>
+              <div class="field">
+                <label for="scan-per-ch-input">챕터당 페이지 수</label>
+                <input class="input" id="scan-per-ch-input" type="number" min="1" max="500" value="${Number(state.scanImportPerChapter) || 50}">
+              </div>
+            </div>
+            <div class="form-row">
+              <button class="btn btn-primary" id="submit-scan-import-btn" type="submit" ${state.scanImporting ? "disabled" : ""}>${state.scanImporting ? "등록 중..." : "스캔 교재 등록"}</button>
+            </div>
+          </form>
+
+          <hr style="border-color:var(--border);width:100%">
+
+          <div class="form-grid">
+            <div>
+              <strong>2. 브라우저 직접 폴더 열기</strong>
+              <span class="muted"> (서버 등록 없이 브라우저에서 즉시 열람)</span>
+            </div>
+            <div class="form-row">
+              <button class="btn" id="browser-pick-dir-btn" type="button">📁 교재 폴더 선택해서 바로 열기</button>
+              <input type="file" id="browser-scan-dir-input" webkitdirectory multiple accept="image/*" class="input" style="max-width:340px">
+            </div>
+          </div>
+
+          <hr style="border-color:var(--border);width:100%">
+
+          <div class="form-grid">
+            <div>
+              <strong>3. 등록된 로컬 스캔 교재 관리</strong>
+              <span class="muted"> (목록에서 제거해도 디스크의 원본 이미지 파일은 삭제되지 않습니다)</span>
+            </div>
+            ${
+              state.localScanBooks.length === 0
+                ? `<div class="muted">등록된 로컬 스캔 교재가 없습니다.</div>`
+                : state.localScanBooks
+                    .map(
+                      (book) => `
+                <div class="form-row" style="justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:8px">
+                  <div>
+                    <strong>${escapeHtml(book.title)}</strong>
+                    <span class="tag">${Number(book.totalPages || 0)}페이지</span>
+                  </div>
+                  <button class="btn btn-sm btn-danger" data-delete-scan-book="${escapeHtml(book.id)}" type="button">목록에서 제거</button>
+                </div>
+              `
+                    )
+                    .join("")
+            }
+          </div>
+        `
+            : `
+          <div class="form-grid">
+            <div>
+              <strong>브라우저 직접 폴더 열기</strong>
+              <span class="muted"> (GitHub Pages / 정적 호스팅 모드 · 파일을 서버로 업로드하지 않고 브라우저에서 바로 열람)</span>
+            </div>
+            <div class="form-row">
+              <button class="btn btn-primary" id="browser-pick-dir-btn" type="button">📁 교재 폴더 선택해서 바로 열기</button>
+              <input type="file" id="browser-scan-dir-input" webkitdirectory multiple accept="image/*" class="input" style="display:none">
+            </div>
+            <p class="muted" style="font-size:0.84rem">
+              💡 로컬 PC에서 <code>Start-StudyHub.cmd</code>를 실행하면 대용량 제로카피 등록 및 Windows OCR 자동 학습화(목차 추출·본문 검색·SRS 카드/문제 자동 생성) 기능이 활성화됩니다.
+            </p>
+          </div>
+        `
+        }
       </div>
     `
         : ""
@@ -510,6 +690,13 @@ function renderTextbooks() {
                   const currentPage = pages[idx];
                   const nextPage = state.scanSpread && idx + 1 < pages.length ? pages[idx + 1] : null;
                   const widthStyle = state.scanSpread ? `width:${Math.round(state.scanZoom * 0.48)}%` : `width:${state.scanZoom}%`;
+                  const imgClasses = `scan-page-img${state.scanInvert ? " invert" : ""}${state.scanEnhance ? " enhance" : ""}`;
+                  const canAutoAnalyze = state.hasLocalServer && !activeTb.isBrowserScanBook;
+                  const bookToc = Array.isArray(activeTb.bookToc) ? activeTb.bookToc : [];
+                  const autoSummary =
+                    state.lastAutoSummary && state.lastAutoSummary.bookId === activeTb.scanBookId
+                      ? state.lastAutoSummary
+                      : null;
                   return `
                     <div class="scan-reader">
                       <div class="scan-toolbar">
@@ -521,15 +708,106 @@ function renderTextbooks() {
                         </div>
                         <div class="form-row">
                           <button class="btn btn-sm" id="scan-spread-btn" type="button">${state.scanSpread ? "📄 1면 보기" : "📖 2면 펼침"}</button>
+                          <button class="btn btn-sm ${state.scanInvert ? "btn-primary" : ""}" id="scan-invert-btn" type="button" title="어두운 화면용 반전 필터">🌙 반전</button>
+                          <button class="btn btn-sm ${state.scanEnhance ? "btn-primary" : ""}" id="scan-enhance-btn" type="button" title="글자 대비 및 선명도 향상">✨ 선명</button>
                           <button class="btn btn-sm" id="scan-zoom-out" type="button">−</button>
                           <span style="font-size:0.82rem;min-width:44px;text-align:center">${state.scanZoom}%</span>
                           <button class="btn btn-sm" id="scan-zoom-in" type="button">+</button>
+                          ${
+                            canAutoAnalyze
+                              ? `
+                            <button class="btn btn-sm" id="auto-toc-btn" type="button" ${state.autoBusy ? "disabled" : ""}>${state.autoBusy ? "⏳ 처리 중..." : "📑 자동 목차 추출"}</button>
+                            <button class="btn btn-sm btn-primary" id="auto-study-btn" type="button" ${state.autoBusy ? "disabled" : ""}>${state.autoBusy ? "⏳ 분석 중..." : "🤖 이 구간 자동 학습화"}</button>
+                          `
+                              : ""
+                          }
                         </div>
                       </div>
+
+                      ${
+                        bookToc.length > 0
+                          ? `
+                        <div class="auto-panel" id="auto-toc-panel">
+                          <div class="form-row" style="justify-content:space-between">
+                            <strong style="font-size:0.84rem">📑 자동 추출 목차 (${bookToc.length})</strong>
+                            <span class="muted" style="font-size:0.76rem">클릭 시 해당 페이지로 즉시 이동</span>
+                          </div>
+                          <div class="toc-list">
+                            ${bookToc
+                              .map((item) => {
+                                const pageNum = Number(item?.pageNum ?? item?.page ?? 0);
+                                const label = String(item?.title ?? item?.label ?? "").trim();
+                                if (!Number.isFinite(pageNum) || pageNum < 1) return "";
+                                return `<button class="toc-chip" data-toc-page="${pageNum}" type="button"><strong>p.${pageNum}</strong><span>${escapeHtml(label)}</span></button>`;
+                              })
+                              .join("")}
+                          </div>
+                        </div>
+                      `
+                          : ""
+                      }
+
+                      ${
+                        canAutoAnalyze
+                          ? `
+                        <div class="auto-panel" id="auto-search-panel">
+                          <form class="form-row" id="auto-search-form" style="width:100%">
+                            <input class="input" id="auto-search-input" type="search" placeholder="스캔 교재 본문 OCR 검색..." value="${escapeHtml(state.autoSearchQuery)}" style="flex:1">
+                            <button class="btn btn-sm btn-primary" id="auto-search-btn" type="submit" ${state.autoBusy ? "disabled" : ""}>🔍 본문 검색</button>
+                          </form>
+                          ${
+                            state.autoSearchResults.length > 0
+                              ? `
+                            <div class="form-grid" style="gap:6px;max-height:180px;overflow-y:auto">
+                              ${state.autoSearchResults
+                                .map((hit) => {
+                                  const pageNum = Number(hit?.pageNum ?? hit?.page ?? 0);
+                                  const snippet = String(hit?.snippet ?? hit?.text ?? hit?.excerpt ?? "").trim();
+                                  if (!Number.isFinite(pageNum) || pageNum < 1) return "";
+                                  return `<button class="search-hit" data-search-page="${pageNum}" type="button"><strong>p.${pageNum}</strong><span class="muted">${escapeHtml(snippet)}</span></button>`;
+                                })
+                                .join("")}
+                            </div>
+                          `
+                              : ""
+                          }
+                        </div>
+                      `
+                          : ""
+                      }
+
+                      ${
+                        autoSummary
+                          ? `
+                        <div class="auto-panel" id="auto-summary-card" style="border-color:var(--primary)">
+                          <div class="form-row" style="justify-content:space-between">
+                            <div class="form-row" style="gap:6px">
+                              <strong style="font-size:0.9rem">🤖 자동 학습화 결과 (p.${autoSummary.startPage}–${autoSummary.endPage})</strong>
+                              <span class="tag tag-success">SRS 카드 +${autoSummary.cardsAdded}장</span>
+                              <span class="tag">연습문제 +${autoSummary.questionsAdded}개</span>
+                            </div>
+                            <button class="btn btn-sm btn-ghost" id="close-auto-summary-btn" type="button" title="닫기">✕</button>
+                          </div>
+                          ${
+                            autoSummary.bullets.length > 0
+                              ? `<ul style="margin:4px 0 6px;padding-left:20px;font-size:0.86rem;line-height:1.55">${autoSummary.bullets
+                                  .map((b) => `<li>${escapeHtml(b)}</li>`)
+                                  .join("")}</ul>`
+                              : `<div class="muted" style="font-size:0.84rem">선택 구간의 핵심 학습 자료가 생성되었습니다.</div>`
+                          }
+                          <div class="form-row">
+                            <button class="btn btn-sm btn-primary" id="auto-goto-srs-btn" type="button">🧠 생성된 SRS 카드 바로 복습</button>
+                            <button class="btn btn-sm" id="auto-goto-cbt-btn" type="button">📝 생성된 문제 바로 풀기</button>
+                          </div>
+                        </div>
+                      `
+                          : ""
+                      }
+
                       <input type="range" min="0" max="${Math.max(0, pages.length - 1)}" value="${idx}" id="scan-page-slider">
                       <div class="scan-stage ${state.scanSpread ? "spread" : ""}" id="scan-stage">
-                        <img class="scan-page-img" src="${escapeHtml(currentPage.url)}" alt="p.${currentPage.pageNum} (${escapeHtml(currentPage.name)})" style="${widthStyle}">
-                        ${nextPage ? `<img class="scan-page-img" src="${escapeHtml(nextPage.url)}" alt="p.${nextPage.pageNum} (${escapeHtml(nextPage.name)})" style="${widthStyle}">` : ""}
+                        <img class="${imgClasses}" src="${escapeHtml(currentPage.url)}" alt="p.${currentPage.pageNum} (${escapeHtml(currentPage.name)})" style="${widthStyle}">
+                        ${nextPage ? `<img class="${imgClasses}" src="${escapeHtml(nextPage.url)}" alt="p.${nextPage.pageNum} (${escapeHtml(nextPage.name)})" style="${widthStyle}">` : ""}
                       </div>
                     </div>
                   `;
@@ -579,7 +857,11 @@ function renderTextbooks() {
                     .map((b) => {
                       const label = typeof b === "string" ? b : (b?.label ?? "");
                       const dateStr = typeof b === "object" && b?.createdAt ? String(b.createdAt).slice(0, 10) : "";
-                      return `<li>${escapeHtml(label)}${dateStr ? ` <span class="muted">(${escapeHtml(dateStr)})</span>` : ""}</li>`;
+                      const pageMatch = activeTb.isScanBook ? label.match(/\bp\.(\d+)\b/i) : null;
+                      const labelHtml = pageMatch
+                        ? `<button class="bookmark-jump-btn" data-bm-page="${Number(pageMatch[1])}" type="button">${escapeHtml(label)}</button>`
+                        : escapeHtml(label);
+                      return `<li>${labelHtml}${dateStr ? ` <span class="muted">(${escapeHtml(dateStr)})</span>` : ""}</li>`;
                     })
                     .join("")}</ul></div>`
                 : ""
@@ -623,6 +905,12 @@ function renderTextbooks() {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
+      if (resp.status === 405 || resp.status === 404 || resp.status === 501) {
+        state.hasLocalServer = false;
+        toast("정적 호스팅 환경이 감지되어 브라우저 폴더 선택기로 전환합니다.", "info");
+        await openBrowserScanFolderPicker();
+        return;
+      }
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         toast(data?.error || `폴더 선택기를 열 수 없습니다. (HTTP ${resp.status})`, "error");
@@ -635,9 +923,15 @@ function renderTextbooks() {
         }
         render();
       }
-    } catch (err) {
-      toast(`폴더 찾아보기 실패: ${err.message}`, "error");
+    } catch {
+      state.hasLocalServer = false;
+      toast("로컬 서버에 연결할 수 없어 브라우저 폴더 선택기로 전환합니다.", "info");
+      await openBrowserScanFolderPicker();
     }
+  });
+
+  document.getElementById("browser-pick-dir-btn")?.addEventListener("click", async () => {
+    await openBrowserScanFolderPicker();
   });
 
   document.getElementById("scan-import-form")?.addEventListener("submit", async (e) => {
@@ -692,73 +986,11 @@ function renderTextbooks() {
 
   document.getElementById("browser-scan-dir-input")?.addEventListener("change", (e) => {
     const files = Array.from(e.target.files || []);
-    const imageFiles = files.filter(
-      (f) =>
-        (f.type && f.type.startsWith("image/")) ||
-        /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name || "")
-    );
-    if (imageFiles.length === 0) {
-      toast("선택한 폴더에 이미지 파일이 없습니다.", "error");
-      return;
-    }
-
-    imageFiles.sort((a, b) =>
-      (a.webkitRelativePath || a.name).localeCompare(
-        b.webkitRelativePath || b.name,
-        undefined,
-        { numeric: true, sensitivity: "base" }
-      )
-    );
-
-    const firstRel = imageFiles[0].webkitRelativePath || "";
-    const folderName = firstRel.includes("/")
-      ? firstRel.split("/")[0]
-      : state.scanImportTitle.trim() || "브라우저 스캔 교재";
-    const pagesPerChapter = Math.max(1, Math.min(500, Number(state.scanImportPerChapter) || 50));
-    const bookId = uid("browser-scan");
-    const chapters = [];
-
-    for (let i = 0; i < imageFiles.length; i += pagesPerChapter) {
-      const chunk = imageFiles.slice(i, i + pagesPerChapter);
-      const startPage = i + 1;
-      const endPage = i + chunk.length;
-      const chOrder = chapters.length + 1;
-      chapters.push({
-        id: `${bookId}-ch-${chOrder}`,
-        title: `${folderName} (p.${startPage}–${endPage})`,
-        order: chOrder,
-        startPage,
-        endPage,
-        pages: chunk.map((file, idx) => ({
-          pageNum: startPage + idx,
-          name: file.name,
-          relPath: file.webkitRelativePath || file.name,
-          url: URL.createObjectURL(file),
-        })),
-      });
-    }
-
-    const browserBook = {
-      id: bookId,
-      title: folderName,
-      totalPages: imageFiles.length,
-      importedAt: new Date().toISOString(),
-      isBrowserBook: true,
-      chapters,
-    };
-
-    state.browserScanBooks.push(browserBook);
-    state.data.textbooks = mergeScanBooksIntoTextbooks(
-      state.data.textbooks,
-      state.localScanBooks,
-      state.browserScanBooks
-    );
-    state.tbSubject = folderName;
-    state.selectedTbId = chapters[0]?.id || null;
-    state.scanPageIdx = 0;
-    state.showScanImportForm = false;
-    toast(`"${folderName}" (${imageFiles.length}페이지)를 브라우저에서 열었습니다.`, "success");
-    render();
+    const entries = files.map((file) => ({
+      file,
+      relPath: file.webkitRelativePath || file.name,
+    }));
+    loadBrowserScanFiles(entries);
   });
 
   document.querySelectorAll("[data-delete-scan-book]").forEach((btn) => {
@@ -843,9 +1075,14 @@ function renderTextbooks() {
 
   document.querySelectorAll("[data-tb-id]").forEach((el) => {
     el.addEventListener("click", () => {
+      const prevBookId = activeTb?.scanBookId || null;
       state.selectedTbId = el.dataset.tbId;
       const picked = state.data.textbooks.find((t) => t.id === state.selectedTbId);
       state.scanPageIdx = picked?.lastPageIndex || 0;
+      if ((picked?.scanBookId || null) !== prevBookId) {
+        state.autoSearchResults = [];
+        state.autoSearchQuery = "";
+      }
       render();
     });
   });
@@ -884,6 +1121,14 @@ function renderTextbooks() {
       state.scanSpread = !state.scanSpread;
       render();
     });
+    document.getElementById("scan-invert-btn")?.addEventListener("click", () => {
+      state.scanInvert = !state.scanInvert;
+      render();
+    });
+    document.getElementById("scan-enhance-btn")?.addEventListener("click", () => {
+      state.scanEnhance = !state.scanEnhance;
+      render();
+    });
     document.getElementById("scan-zoom-out")?.addEventListener("click", () => {
       state.scanZoom = Math.max(50, state.scanZoom - 15);
       render();
@@ -891,6 +1136,238 @@ function renderTextbooks() {
     document.getElementById("scan-zoom-in")?.addEventListener("click", () => {
       state.scanZoom = Math.min(200, state.scanZoom + 15);
       render();
+    });
+
+    document.getElementById("auto-toc-btn")?.addEventListener("click", async () => {
+      if (state.autoBusy || !activeTb.scanBookId) return;
+      state.autoBusy = true;
+      render();
+      try {
+        const resp = await fetch("./api/local-books/auto-toc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bookId: activeTb.scanBookId, maxFrontPages: 20 }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data?.error || data?.message || `서버 오류 (${resp.status})`);
+        }
+        await reloadData();
+        const tocItems = Array.isArray(data?.toc)
+          ? data.toc
+          : state.data.textbooks.find((t) => t.id === activeTb.id)?.bookToc || [];
+        if (tocItems.length > 0) {
+          toast(`자동 목차 추출 완료! ${tocItems.length}개 항목을 찾았습니다.`, "success");
+        } else {
+          toast("앞부분 페이지에서 목차 항목을 찾지 못했습니다.", "info");
+        }
+      } catch (err) {
+        toast(`자동 목차 추출 실패: ${err.message}`, "error");
+      } finally {
+        state.autoBusy = false;
+        render();
+      }
+    });
+
+    document.getElementById("auto-study-btn")?.addEventListener("click", async () => {
+      if (state.autoBusy || !activeTb.scanBookId) return;
+      const pages = activeTb.scanPages || [];
+      const currentPage = pages[state.scanPageIdx];
+      if (!currentPage) return;
+      const startPage = currentPage.pageNum;
+      const endPage = Math.min(activeTb.endPage, startPage + 4);
+      state.autoBusy = true;
+      render();
+      try {
+        const resp = await fetch("./api/local-books/auto-study", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            bookId: activeTb.scanBookId,
+            startPage,
+            endPage,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data?.error || data?.message || `서버 오류 (${resp.status})`);
+        }
+
+        const rawCards = Array.isArray(data?.cards) ? data.cards : [];
+        const existingCardIds = new Set(state.data.cards.map((c) => c.id));
+        const newCards = [];
+        for (const c of rawCards) {
+          if (!c || typeof c !== "object") continue;
+          const cardId = c.id || uid("card-auto");
+          if (existingCardIds.has(cardId)) continue;
+          existingCardIds.add(cardId);
+          const normalized = {
+            ...createCard({
+              id: cardId,
+              deck: c.deck || activeTb.subject,
+              front: c.front || "",
+              back: c.back || "",
+              hint: c.hint || "",
+              sourceType: c.sourceType || "auto-ocr",
+              sourceId: c.sourceId || activeTb.id,
+              tags: Array.isArray(c.tags) ? c.tags : ["자동생성"],
+            }),
+            ...c,
+            id: cardId,
+          };
+          newCards.push(normalized);
+        }
+        if (newCards.length > 0) {
+          await putMany("cards", newCards);
+          state.data.cards.push(...newCards);
+        }
+
+        const rawQuestions = Array.isArray(data?.questions) ? data.questions : [];
+        const existingQIds = new Set(state.data.questions.map((q) => q.id));
+        const newQuestions = [];
+        for (const q of rawQuestions) {
+          if (!q || typeof q !== "object") continue;
+          const qId = q.id || uid("q-auto");
+          if (existingQIds.has(qId)) continue;
+          existingQIds.add(qId);
+          newQuestions.push({
+            id: qId,
+            subject: q.subject || activeTb.subject,
+            chapterId: q.chapterId || activeTb.id,
+            question: q.question || "",
+            choices: Array.isArray(q.choices) ? q.choices : [],
+            answerIndex: typeof q.answerIndex === "number" ? q.answerIndex : 0,
+            explanation: q.explanation || "",
+            tags: Array.isArray(q.tags) ? q.tags : ["자동생성"],
+            attempts: 0,
+            wrongCount: 0,
+            lastResult: null,
+            lastAttemptAt: null,
+            bookmarked: false,
+            ...q,
+            id: qId,
+          });
+        }
+        if (newQuestions.length > 0) {
+          await putMany("questions", newQuestions);
+          state.data.questions.push(...newQuestions);
+        }
+
+        refreshDueBadge();
+        rebuildSrsQueue();
+
+        const rawBullets = Array.isArray(data?.summaryBullets)
+          ? data.summaryBullets
+          : Array.isArray(data?.bullets)
+            ? data.bullets
+            : Array.isArray(data?.summary)
+              ? data.summary
+              : typeof data?.summary === "string" && data.summary.trim()
+                ? data.summary
+                    .split(/\r?\n/)
+                    .map((line) => line.replace(/^[-•*]\s*/, "").trim())
+                    .filter(Boolean)
+                : [];
+
+        const pageCount = Math.max(1, endPage - startPage + 1);
+        state.lastAutoSummary = {
+          bookId: activeTb.scanBookId,
+          startPage,
+          endPage,
+          pageCount,
+          bullets: rawBullets,
+          cardsAdded: newCards.length,
+          questionsAdded: newQuestions.length,
+          deck: newCards[0]?.deck || rawCards[0]?.deck || activeTb.subject,
+          questionSubject: newQuestions[0]?.subject || rawQuestions[0]?.subject || activeTb.subject,
+        };
+
+        toast(
+          `${pageCount}페이지 자동 분석 완료! SRS 카드 ${newCards.length}장 · 연습문제 ${newQuestions.length}개 자동 생성됨`,
+          "success"
+        );
+      } catch (err) {
+        toast(`자동 학습화 실패: ${err.message}`, "error");
+      } finally {
+        state.autoBusy = false;
+        render();
+      }
+    });
+
+    document.querySelectorAll("[data-toc-page]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        jumpToScanBookPage(activeTb.scanBookId, Number(btn.dataset.tocPage));
+      });
+    });
+
+    document.getElementById("auto-search-input")?.addEventListener("input", (e) => {
+      state.autoSearchQuery = e.target.value;
+    });
+
+    document.getElementById("auto-search-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.autoBusy || !activeTb.scanBookId) return;
+      const q = state.autoSearchQuery.trim();
+      if (!q) {
+        state.autoSearchResults = [];
+        render();
+        return;
+      }
+      state.autoBusy = true;
+      render();
+      try {
+        const url = `./api/local-books/search?bookId=${encodeURIComponent(activeTb.scanBookId)}&q=${encodeURIComponent(q)}`;
+        const resp = await fetch(url, { cache: "no-store" });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data?.error || data?.message || `서버 오류 (${resp.status})`);
+        }
+        const hits = Array.isArray(data?.results)
+          ? data.results
+          : Array.isArray(data?.hits)
+            ? data.hits
+            : Array.isArray(data?.matches)
+              ? data.matches
+              : [];
+        state.autoSearchResults = hits;
+        if (hits.length === 0) {
+          toast(`"${q}" 검색 결과가 없습니다. 먼저 구간 자동 학습화/OCR을 실행해 보세요.`, "info");
+        }
+      } catch (err) {
+        toast(`본문 검색 실패: ${err.message}`, "error");
+      } finally {
+        state.autoBusy = false;
+        render();
+      }
+    });
+
+    document.querySelectorAll("[data-search-page]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        jumpToScanBookPage(activeTb.scanBookId, Number(btn.dataset.searchPage));
+      });
+    });
+
+    document.getElementById("close-auto-summary-btn")?.addEventListener("click", () => {
+      state.lastAutoSummary = null;
+      render();
+    });
+
+    document.getElementById("auto-goto-srs-btn")?.addEventListener("click", () => {
+      state.srsDeck = state.lastAutoSummary?.deck || "ALL";
+      rebuildSrsQueue();
+      setTab("srs");
+    });
+
+    document.getElementById("auto-goto-cbt-btn")?.addEventListener("click", () => {
+      state.cbtSubject = state.lastAutoSummary?.questionSubject || "ALL";
+      state.cbtMode = "all";
+      setTab("cbt");
+    });
+
+    document.querySelectorAll("[data-bm-page]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        jumpToScanBookPage(activeTb.scanBookId, Number(btn.dataset.bmPage));
+      });
     });
 
     document.getElementById("tb-progress-slider")?.addEventListener("change", async (e) => {
