@@ -39,6 +39,10 @@ const state = {
   tbQuery: "",
   selectedTbId: null,
   showNewTbForm: false,
+  localScanBooks: [],
+  scanPageIdx: 0,
+  scanSpread: false,
+  scanZoom: 100,
   // CBT UI state
   cbtSubject: "ALL",
   cbtMode: "all",
@@ -118,8 +122,81 @@ function refreshDueBadge() {
   if (navDueBadge) navDueBadge.textContent = String(summary.dueCount);
 }
 
+async function fetchLocalScanBooks() {
+  try {
+    const resp = await fetch("./api/local-books", { cache: "no-store" });
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return Array.isArray(data?.books) ? data.books : [];
+  } catch {
+    return [];
+  }
+}
+
+function mergeScanBooksIntoTextbooks(dbTextbooks, scanBooks) {
+  const byId = new Map(dbTextbooks.map((t) => [t.id, t]));
+  const merged = [...dbTextbooks.filter((t) => !t.isScanBookMeta)];
+  let baseOrder = merged.length;
+
+  for (const book of scanBooks) {
+    for (const ch of book.chapters || []) {
+      const saved = byId.get(ch.id) || {};
+      baseOrder += 1;
+      merged.push({
+        id: ch.id,
+        subject: book.title,
+        title: ch.title,
+        order: ch.order ?? baseOrder,
+        content: saved.content || "",
+        tags: saved.tags || ["스캔교재", book.title],
+        bookmarks: saved.bookmarks || [],
+        highlights: saved.highlights || [],
+        notes: saved.notes || "",
+        images: [],
+        readProgress: typeof saved.readProgress === "number" ? saved.readProgress : 0,
+        lastPageIndex: typeof saved.lastPageIndex === "number" ? saved.lastPageIndex : 0,
+        updatedAt: saved.updatedAt || book.importedAt || new Date().toISOString(),
+        isScanBook: true,
+        scanBookId: book.id,
+        scanPages: ch.pages || [],
+        startPage: ch.startPage,
+        endPage: ch.endPage,
+        totalBookPages: book.totalPages,
+      });
+    }
+  }
+  return merged;
+}
+
+async function saveTextbookRecord(tb) {
+  if (tb.isScanBook) {
+    const meta = {
+      id: tb.id,
+      subject: tb.subject,
+      title: tb.title,
+      order: tb.order,
+      content: tb.content || "",
+      tags: tb.tags || [],
+      bookmarks: tb.bookmarks || [],
+      highlights: tb.highlights || [],
+      notes: tb.notes || "",
+      images: [],
+      readProgress: tb.readProgress || 0,
+      lastPageIndex: tb.lastPageIndex || 0,
+      updatedAt: new Date().toISOString(),
+      isScanBookMeta: true,
+    };
+    await putItem("textbooks", meta);
+    return;
+  }
+  await putItem("textbooks", tb);
+}
+
 async function reloadData() {
-  state.data = await getAllDataSnapshot();
+  const snapshot = await getAllDataSnapshot();
+  state.localScanBooks = await fetchLocalScanBooks();
+  snapshot.textbooks = mergeScanBooksIntoTextbooks(snapshot.textbooks, state.localScanBooks);
+  state.data = snapshot;
   const savedPrefs = state.data.settings.find((s) => s.key === "prefs");
   if (savedPrefs) {
     state.prefs = { ...state.prefs, ...savedPrefs };
@@ -128,6 +205,7 @@ async function reloadData() {
   refreshDueBadge();
   if (!state.selectedTbId && state.data.textbooks.length > 0) {
     state.selectedTbId = state.data.textbooks[0].id;
+    state.scanPageIdx = state.data.textbooks[0].lastPageIndex || 0;
   }
 }
 
@@ -328,7 +406,41 @@ function renderTextbooks() {
           </div>
 
           <h2 style="margin:6px 0 14px">${escapeHtml(activeTb.title)}</h2>
-          <article class="markdown-body" id="tb-markdown-body">${renderMarkdown(activeTb.content)}</article>
+          ${
+            activeTb.isScanBook && (activeTb.scanPages || []).length > 0
+              ? (() => {
+                  const pages = activeTb.scanPages;
+                  const idx = Math.max(0, Math.min(state.scanPageIdx, pages.length - 1));
+                  state.scanPageIdx = idx;
+                  const currentPage = pages[idx];
+                  const nextPage = state.scanSpread && idx + 1 < pages.length ? pages[idx + 1] : null;
+                  const widthStyle = state.scanSpread ? `width:${Math.round(state.scanZoom * 0.48)}%` : `width:${state.scanZoom}%`;
+                  return `
+                    <div class="scan-reader">
+                      <div class="scan-toolbar">
+                        <div class="form-row">
+                          <button class="btn btn-sm" id="scan-prev-btn" type="button" ${idx === 0 ? "disabled" : ""}>◀ 이전</button>
+                          <span style="font-size:0.86rem;font-weight:700">p.${currentPage.pageNum}${nextPage ? `–${nextPage.pageNum}` : ""} / ${activeTb.endPage}</span>
+                          <button class="btn btn-sm" id="scan-next-btn" type="button" ${idx >= pages.length - 1 ? "disabled" : ""}>다음 ▶</button>
+                          <input class="input" id="scan-jump-input" type="number" min="${activeTb.startPage}" max="${activeTb.endPage}" value="${currentPage.pageNum}" style="width:84px;padding:5px 8px" title="페이지 번호로 이동">
+                        </div>
+                        <div class="form-row">
+                          <button class="btn btn-sm" id="scan-spread-btn" type="button">${state.scanSpread ? "📄 1면 보기" : "📖 2면 펼침"}</button>
+                          <button class="btn btn-sm" id="scan-zoom-out" type="button">−</button>
+                          <span style="font-size:0.82rem;min-width:44px;text-align:center">${state.scanZoom}%</span>
+                          <button class="btn btn-sm" id="scan-zoom-in" type="button">+</button>
+                        </div>
+                      </div>
+                      <input type="range" min="0" max="${Math.max(0, pages.length - 1)}" value="${idx}" id="scan-page-slider">
+                      <div class="scan-stage ${state.scanSpread ? "spread" : ""}" id="scan-stage">
+                        <img class="scan-page-img" src="${escapeHtml(currentPage.url)}" alt="p.${currentPage.pageNum} (${escapeHtml(currentPage.name)})" style="${widthStyle}">
+                        ${nextPage ? `<img class="scan-page-img" src="${escapeHtml(nextPage.url)}" alt="p.${nextPage.pageNum} (${escapeHtml(nextPage.name)})" style="${widthStyle}">` : ""}
+                      </div>
+                    </div>
+                  `;
+                })()
+              : `<article class="markdown-body" id="tb-markdown-body">${renderMarkdown(activeTb.content)}</article>`
+          }
 
           <hr style="border-color:var(--border);margin:18px 0">
 
@@ -430,15 +542,59 @@ function renderTextbooks() {
   document.querySelectorAll("[data-tb-id]").forEach((el) => {
     el.addEventListener("click", () => {
       state.selectedTbId = el.dataset.tbId;
+      const picked = state.data.textbooks.find((t) => t.id === state.selectedTbId);
+      state.scanPageIdx = picked?.lastPageIndex || 0;
       render();
     });
   });
 
   if (activeTb) {
+    const goScanPage = async (nextIdx) => {
+      const pages = activeTb.scanPages || [];
+      if (pages.length === 0) return;
+      const clamped = Math.max(0, Math.min(nextIdx, pages.length - 1));
+      state.scanPageIdx = clamped;
+      activeTb.lastPageIndex = clamped;
+      activeTb.readProgress = Math.max(
+        activeTb.readProgress || 0,
+        Math.round(((clamped + 1) / pages.length) * 100)
+      );
+      await saveTextbookRecord(activeTb);
+      render();
+    };
+
+    document.getElementById("scan-prev-btn")?.addEventListener("click", () => {
+      goScanPage(state.scanPageIdx - (state.scanSpread ? 2 : 1));
+    });
+    document.getElementById("scan-next-btn")?.addEventListener("click", () => {
+      goScanPage(state.scanPageIdx + (state.scanSpread ? 2 : 1));
+    });
+    document.getElementById("scan-page-slider")?.addEventListener("input", (e) => {
+      goScanPage(Number(e.target.value));
+    });
+    document.getElementById("scan-jump-input")?.addEventListener("change", (e) => {
+      const targetPage = Number(e.target.value);
+      const pages = activeTb.scanPages || [];
+      const foundIdx = pages.findIndex((p) => p.pageNum === targetPage);
+      if (foundIdx >= 0) goScanPage(foundIdx);
+    });
+    document.getElementById("scan-spread-btn")?.addEventListener("click", () => {
+      state.scanSpread = !state.scanSpread;
+      render();
+    });
+    document.getElementById("scan-zoom-out")?.addEventListener("click", () => {
+      state.scanZoom = Math.max(50, state.scanZoom - 15);
+      render();
+    });
+    document.getElementById("scan-zoom-in")?.addEventListener("click", () => {
+      state.scanZoom = Math.min(200, state.scanZoom + 15);
+      render();
+    });
+
     document.getElementById("tb-progress-slider")?.addEventListener("change", async (e) => {
       activeTb.readProgress = Number(e.target.value);
       activeTb.updatedAt = new Date().toISOString();
-      await putItem("textbooks", activeTb);
+      await saveTextbookRecord(activeTb);
       await logStudy({ type: "textbook", subject: activeTb.subject, count: 1, durationSec: 120 });
       toast(`진도율이 ${activeTb.readProgress}%로 저장되었습니다.`, "success");
       render();
@@ -447,30 +603,36 @@ function renderTextbooks() {
     document.getElementById("tb-save-notes-btn")?.addEventListener("click", async () => {
       activeTb.notes = document.getElementById("tb-notes-area").value;
       activeTb.updatedAt = new Date().toISOString();
-      await putItem("textbooks", activeTb);
+      await saveTextbookRecord(activeTb);
       toast("메모가 저장되었습니다.", "success");
     });
 
     document.getElementById("tb-bookmark-btn")?.addEventListener("click", async () => {
       const sel = window.getSelection()?.toString().trim();
-      const label = sel ? sel.slice(0, 60) : `${activeTb.title} (${activeTb.readProgress || 0}%)`;
+      const scanPage = activeTb.isScanBook ? activeTb.scanPages?.[state.scanPageIdx] : null;
+      const label = sel
+        ? sel.slice(0, 60)
+        : scanPage
+          ? `${activeTb.title} · p.${scanPage.pageNum} (${scanPage.name})`
+          : `${activeTb.title} (${activeTb.readProgress || 0}%)`;
       activeTb.bookmarks = activeTb.bookmarks || [];
       activeTb.bookmarks.push({ id: uid("bm"), label, snippet: sel || "", createdAt: new Date().toISOString() });
-      await putItem("textbooks", activeTb);
+      await saveTextbookRecord(activeTb);
       toast("북마크가 추가되었습니다.", "success");
       render();
     });
 
     document.getElementById("tb-to-srs-btn")?.addEventListener("click", async () => {
       const selectedText = window.getSelection()?.toString().trim();
-      const front = selectedText || `${activeTb.title} 핵심 정리`;
-      const back = activeTb.notes?.trim() || activeTb.content.slice(0, 220);
+      const scanPage = activeTb.isScanBook ? activeTb.scanPages?.[state.scanPageIdx] : null;
+      const front = selectedText || (scanPage ? `${activeTb.subject} p.${scanPage.pageNum} 핵심 정리` : `${activeTb.title} 핵심 정리`);
+      const back = activeTb.notes?.trim() || (scanPage ? `교재 ${activeTb.title} p.${scanPage.pageNum} (${scanPage.name}) 복습` : activeTb.content.slice(0, 220));
       const card = createCard({
         id: uid("card-tb"),
         deck: activeTb.subject,
         front,
         back,
-        hint: activeTb.title,
+        hint: scanPage ? `${activeTb.title} p.${scanPage.pageNum}` : activeTb.title,
         sourceType: "textbook",
         sourceId: activeTb.id,
         tags: [...(activeTb.tags || []), "교재발췌"],
@@ -488,7 +650,7 @@ function renderTextbooks() {
       reader.onload = async () => {
         activeTb.images = activeTb.images || [];
         activeTb.images.push({ id: uid("img"), name: file.name, dataUrl: String(reader.result) });
-        await putItem("textbooks", activeTb);
+        await saveTextbookRecord(activeTb);
         toast("스캔 페이지 이미지가 오프라인 저장소에 추가되었습니다.", "success");
         render();
       };
@@ -1135,8 +1297,16 @@ function setupGlobalEvents() {
   window.addEventListener("offline", updateOfflineBadge);
 
   window.addEventListener("keydown", (e) => {
-    if (state.tab !== "srs") return;
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if (state.tab === "textbooks") {
+      if (e.code === "ArrowLeft") {
+        document.getElementById("scan-prev-btn")?.click();
+      } else if (e.code === "ArrowRight") {
+        document.getElementById("scan-next-btn")?.click();
+      }
+      return;
+    }
+    if (state.tab !== "srs") return;
     if (!state.srsQueue[state.srsIndex]) return;
     if (e.code === "Space") {
       e.preventDefault();

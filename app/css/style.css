@@ -511,6 +511,49 @@ html, body {
   display: block;
 }
 
+.scan-reader {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.scan-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.scan-stage {
+  background: #020617;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  overflow: auto;
+  max-height: 75vh;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.scan-stage.spread .scan-page-img {
+  max-width: 49%;
+}
+
+.scan-page-img {
+  display: block;
+  height: auto;
+  border-radius: 6px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  background: #fff;
+}
+
 .toast-container {
   position: fixed;
   right: 20px;

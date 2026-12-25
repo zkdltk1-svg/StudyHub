@@ -22,6 +22,15 @@ python serve.py --host 127.0.0.1 --port 8765 --open
 
 또는 GitHub Pages(`.nojekyll` 포함)에 정적 배포하여 모바일/PC에서 PWA로 설치해 오프라인 사용할 수 있습니다.
 
+## 스캔 교재 폴더 일괄 등록 (대용량 이미지 제로카피)
+로컬 스캔 이미지 폴더(JPG/PNG/WebP 등 수백~수천 장)를 복사 없이 StudyHub에 등록해 1면/2면 펼침·확대/축소·페이지 점프·북마크·메모·SRS 카드 생성을 바로 사용할 수 있습니다.
+
+```powershell
+python tools\import_scan_book.py "C:\경로\스캔교재폴더" --title "공학수학" --pages-per-chapter 50
+```
+- 등록 정보는 `.gitignore` 처리된 `local_books.json`에만 저장되므로 개인 스캔 파일이 GitHub에 업로드되지 않습니다.
+- `Start-StudyHub.cmd` 또는 `python serve.py --open` 실행 시 `📚 교재 뷰어` 탭에 자동 표시됩니다.
+
 ## 테스트 실행
 ```powershell
 python -m unittest discover -s tests -v

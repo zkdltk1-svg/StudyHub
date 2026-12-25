@@ -140,6 +140,60 @@ class StudyHubServerAndPwaTests(unittest.TestCase):
         )
         self.assertGreaterEqual(summary.get("passed", 0), 6, "Expected at least 6 passing browser test suites")
 
+    def test_scan_book_importer_and_local_books_api(self) -> None:
+        from tools.import_scan_book import import_scan_folder
+
+        tmp_root = Path(tempfile.mkdtemp(prefix="studyhub_scan_test_"))
+        try:
+            scan_dir = tmp_root / "sample_book"
+            scan_dir.mkdir()
+            (scan_dir / "page_10.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            (scan_dir / "page_2.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            (scan_dir / "page_1.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            (tmp_root / "secret.txt").write_text("DO_NOT_LEAK", encoding="utf-8")
+
+            reg_path = tmp_root / "local_books.json"
+            book = import_scan_folder(
+                scan_dir,
+                title="테스트 스캔교재",
+                pages_per_chapter=2,
+                registry_path=reg_path,
+            )
+            self.assertEqual(book["totalPages"], 3)
+            self.assertEqual(len(book["chapters"]), 2)
+            # Natural sort order: page_1, page_2, page_10
+            first_ch_names = [p["name"] for p in book["chapters"][0]["pages"]]
+            self.assertEqual(first_ch_names, ["page_1.jpg", "page_2.jpg"])
+
+            srv = serve.create_server("127.0.0.1", 0, ROOT_DIR, registry_path=reg_path)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/local-books") as resp:
+                    self.assertEqual(resp.status, 200)
+                    api_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(api_data["books"]), 1)
+                api_book = api_data["books"][0]
+                self.assertNotIn("sourceDir", api_book)
+                img_url = api_book["chapters"][0]["pages"][0]["url"]
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{img_url}") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("image/jpeg", resp.headers.get("Content-Type", ""))
+                    self.assertEqual(resp.read(), b"\xff\xd8\xff\xd9")
+
+                # Path traversal must be rejected with 404
+                for bad_rel in ["../secret.txt", "%2e%2e/secret.txt", "..%5csecret.txt"]:
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}/local-books/{book['id']}/{bad_rel}")
+                    self.assertEqual(ctx.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
