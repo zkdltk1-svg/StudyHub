@@ -445,6 +445,10 @@ function renderTextbooks() {
           <hr style="border-color:var(--border);margin:18px 0">
 
           <div class="form-grid">
+            ${
+              activeTb.isScanBook
+                ? ""
+                : `
             <div class="field">
               <label>스캔 페이지 이미지 첨부 (오프라인 로컬 저장)</label>
               <input type="file" id="tb-image-input" accept="image/*" class="input">
@@ -463,6 +467,8 @@ function renderTextbooks() {
                   : ""
               }
             </div>
+            `
+            }
 
             <div class="field">
               <label>개인 학습 메모</label>
@@ -569,7 +575,7 @@ function renderTextbooks() {
     document.getElementById("scan-next-btn")?.addEventListener("click", () => {
       goScanPage(state.scanPageIdx + (state.scanSpread ? 2 : 1));
     });
-    document.getElementById("scan-page-slider")?.addEventListener("input", (e) => {
+    document.getElementById("scan-page-slider")?.addEventListener("change", (e) => {
       goScanPage(Number(e.target.value));
     });
     document.getElementById("scan-jump-input")?.addEventListener("change", (e) => {

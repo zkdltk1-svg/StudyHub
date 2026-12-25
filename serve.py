@@ -148,11 +148,11 @@ class StudyHubRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404, "File not found")
             return
 
-        mime_type = (
-            IMAGE_MIME_FALLBACKS.get(target_file.suffix.lower())
-            or mimetypes.guess_type(str(target_file))[0]
-            or "application/octet-stream"
-        )
+        if target_file.suffix.lower() not in IMAGE_MIME_FALLBACKS:
+            self.send_error(404, "File not found")
+            return
+
+        mime_type = IMAGE_MIME_FALLBACKS[target_file.suffix.lower()]
         file_size = target_file.stat().st_size
 
         self._custom_cache_control = "private, max-age=3600"
@@ -167,6 +167,9 @@ class StudyHubRequestHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         self._custom_cache_control = None
         url_path = urllib.parse.urlsplit(self.path).path
+        if url_path == "/local_books.json":
+            self.send_error(404, "File not found")
+            return
         if url_path == "/api/local-books":
             self._handle_api_local_books(send_body=True)
             return
@@ -178,6 +181,9 @@ class StudyHubRequestHandler(http.server.SimpleHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self._custom_cache_control = None
         url_path = urllib.parse.urlsplit(self.path).path
+        if url_path == "/local_books.json":
+            self.send_error(404, "File not found")
+            return
         if url_path == "/api/local-books":
             self._handle_api_local_books(send_body=False)
             return
