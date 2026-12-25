@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <link rel="icon" type="image/svg+xml" href="../app/assets/icon.svg">
+  <title>RUNNING</title>
+</head>
+<body>
+  <pre id="test-result">Running tests...</pre>
+  <script>
+    window.addEventListener("error", (e) => {
+      document.getElementById("test-result").textContent = JSON.stringify({ fatal: e.message || String(e) });
+    });
+    window.addEventListener("unhandledrejection", (e) => {
+      document.getElementById("test-result").textContent = JSON.stringify({ fatal: String(e.reason) });
+    });
+  </script>
+  <script type="module">
+    import { SAMPLE_VERSION, getSampleData } from "../app/js/sample-data.mjs";
+    import { DB_NAME, STORES, openDB, getAll, putItem, putMany, deleteItem, clearStore, seedIfEmpty, getAllDataSnapshot } from "../app/js/db.mjs";
+    import { BACKUP_SCHEMA_VERSION, computeChecksum, createBackupPayload, validateBackupPayload, restoreBackupPayload } from "../app/js/backup.mjs";
+    import { RATINGS, todayKey, addDays, createCard, reviewCard, getCardStatus, getDueCards, getSrsSummary } from "../app/js/srs.mjs";
+    import { filterQuestions, createExamSession, recordAnswer, gradeExamSession, applySessionResultsToQuestions, createSrsCardFromQuestion } from "../app/js/cbt.mjs";
+    import { computeStreak, computeDailyActivity, computeSubjectStats, computeDashboardSummary } from "../app/js/analytics.mjs";
+    import { escapeHtml, renderMarkdown, filterTextbooks } from "../app/js/viewer.mjs";
+
+    const results = [];
+    function assert(cond, msg) {
+      if (!cond) throw new Error(msg || "Assertion failed");
+    }
+    async function test(name, fn) {
+      try {
+        await fn();
+        results.push({ name, passed: true });
+      } catch (err) {
+        results.push({ name, passed: false, error: err.message });
+      }
+    }
+
+    async function runAll() {
+      await test("sample-data structure", () => {
+        assert(SAMPLE_VERSION === 1, "SAMPLE_VERSION should be 1");
+        const data = getSampleData();
+        assert(data.textbooks.length >= 3, "At least 3 textbooks");
+        assert(data.questions.length >= 10, "At least 10 questions");
+        assert(data.cards.length >= 12, "At least 12 cards");
+        assert(data.studyLogs.length >= 5, "At least 5 study logs");
+        assert(data.settings.some((s) => s.key === "prefs"), "Default prefs present");
+      });
+
+      await test("srs SM-2 scheduling & validation", () => {
+        const now = new Date(2026, 11, 25, 10, 0, 0);
+        const card = createCard({ id: "c1", deck: "KEC", front: "Q", back: "A" }, now);
+        assert(getCardStatus(card, now) === "new", "Initial card status should be new");
+
+        const r1 = reviewCard(card, RATINGS.GOOD, now);
+        assert(r1.nextIntervalDays === 1 && r1.card.repetitions === 1, "First GOOD -> 1 day");
+        assert(card.repetitions === 0, "reviewCard must be pure");
+
+        const r2 = reviewCard(r1.card, RATINGS.GOOD, now);
+        assert(r2.nextIntervalDays === 6 && r2.card.repetitions === 2, "Second GOOD -> 6 days");
+
+        const r3 = reviewCard(r2.card, RATINGS.EASY, now);
+        assert(r3.nextIntervalDays >= 15 && r3.card.easeFactor > 2.5, "EASY boosts interval & EF");
+
+        const rAgain = reviewCard(r3.card, RATINGS.AGAIN, now);
+        assert(rAgain.card.repetitions === 0 && rAgain.card.lapses === 1 && rAgain.nextIntervalDays === 1, "AGAIN resets reps and increments lapses");
+
+        let threw = false;
+        try { reviewCard(card, 99, now); } catch (e) { threw = e instanceof RangeError; }
+        assert(threw, "Invalid rating must throw RangeError");
+
+        assert(addDays("2026-12-31", 1) === "2027-01-01", "Year boundary addDays");
+        const due = getDueCards([card, r3.card], { now });
+        assert(due.length === 1 && due[0].id === "c1", "Only due card returned");
+      });
+
+      await test("cbt session, grading, wrong-note & SRS conversion", () => {
+        const sample = getSampleData();
+        const session = createExamSession(sample.questions, { count: 4, shuffle: false });
+        assert(session.questions.length === 4, "Session has 4 questions");
+
+        let s = recordAnswer(session, session.questions[0].id, session.questions[0].answerIndex);
+        const wrongChoice = (session.questions[1].answerIndex + 1) % 4;
+        s = recordAnswer(s, session.questions[1].id, wrongChoice);
+
+        const grade = gradeExamSession(s);
+        assert(grade.total === 4 && grade.answered === 2 && grade.correct === 1 && grade.wrong === 3, "Grading counts match");
+        assert(grade.wrongQuestions.length === 3, "Wrong questions collected");
+
+        const updatedQs = applySessionResultsToQuestions(sample.questions, grade);
+        const q1 = updatedQs.find((q) => q.id === session.questions[1].id);
+        assert(q1.attempts === 1 && q1.wrongCount === 1 && q1.lastResult === "wrong", "Question stats updated");
+
+        const wrongFiltered = filterQuestions(updatedQs, { mode: "wrong" });
+        assert(wrongFiltered.some((q) => q.id === q1.id), "Wrong filter returns wrong question");
+
+        const srsCard = createSrsCardFromQuestion(q1);
+        assert(srsCard.sourceType === "cbt-wrong" && srsCard.sourceId === q1.id, "SRS card linked to CBT question");
+      });
+
+      await test("analytics streak, daily activity & dashboard summary", () => {
+        const now = new Date(2026, 11, 25, 12, 0, 0);
+        const logs = [
+          { id: "l1", date: "2026-12-25", type: "srs", subject: "KEC", count: 5, correctCount: 4, durationSec: 100 },
+          { id: "l2", date: "2026-12-24", type: "cbt", subject: "KEC", count: 3, correctCount: 2, durationSec: 200 },
+          { id: "l3", date: "2026-12-23", type: "textbook", subject: "KEC", count: 1, correctCount: 0, durationSec: 300 },
+          { id: "l4", date: "2026-12-20", type: "srs", subject: "KEC", count: 2, correctCount: 2, durationSec: 60 },
+        ];
+        const streak = computeStreak(logs, now);
+        assert(streak.currentStreak === 3 && streak.longestStreak === 3 && streak.studiedToday === true, "3-day streak");
+
+        const daily = computeDailyActivity(logs, 7, now);
+        assert(daily.length === 7 && daily[6].totalCount === 5 && daily[5].cbtCount === 3, "7-day activity accurate");
+
+        const sample = getSampleData();
+        const dash = computeDashboardSummary({ ...sample, studyLogs: logs }, now);
+        assert(dash.textbookCount === sample.textbooks.length && dash.totalQuestions === sample.questions.length, "Dashboard KPIs match");
+      });
+
+      await test("viewer markdown & XSS escaping", () => {
+        const md = "## 제목\n- **굵게** <script>alert(1)<\/script>\n> 인용\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        const html = renderMarkdown(md);
+        assert(!html.includes("<script>"), "Script tag must be escaped");
+        assert(html.includes("&lt;script&gt;"), "Escaped script present");
+        assert(html.includes("<h2>제목</h2>") && html.includes("<table>") && html.includes("<blockquote>"), "Markdown elements rendered");
+        assert(escapeHtml(`"a"&'b'`) === "&quot;a&quot;&amp;&#39;b&#39;", "escapeHtml works");
+      });
+
+      await test("indexeddb seed, CRUD & backup checksum/restore", async () => {
+        await openDB();
+        for (const s of STORES) await clearStore(s);
+
+        const seeded = await seedIfEmpty();
+        assert(seeded.seeded === true, "First seed should populate DB");
+        const seededAgain = await seedIfEmpty();
+        assert(seededAgain.seeded === false, "Second seed should be no-op");
+
+        const payload = await createBackupPayload();
+        assert(payload.schemaVersion === BACKUP_SCHEMA_VERSION && payload.app === "StudyHub", "Backup metadata valid");
+        const validCheck = validateBackupPayload(payload);
+        assert(validCheck.valid === true, "Fresh backup payload must validate");
+
+        // Tamper checksum test
+        const tampered = structuredClone(payload);
+        tampered.data.textbooks[0].title = "TAMPERED";
+        const tamperCheck = validateBackupPayload(tampered);
+        assert(tamperCheck.valid === false, "Tampered payload must fail checksum validation");
+
+        // Merge restore preserves extra item
+        const extraCard = createCard({ id: "card-extra-merge", deck: "Extra", front: "F", back: "B" });
+        await putItem("cards", extraCard);
+        const mergeRes = await restoreBackupPayload(payload, { mode: "merge" });
+        assert(mergeRes.ok === true, "Merge restore succeeds");
+        const afterMerge = await getAll("cards");
+        assert(afterMerge.some((c) => c.id === "card-extra-merge"), "Merge preserves existing extra item");
+
+        // Replace restore removes extra item
+        const replaceRes = await restoreBackupPayload(payload, { mode: "replace" });
+        assert(replaceRes.ok === true, "Replace restore succeeds");
+        const afterReplace = await getAll("cards");
+        assert(!afterReplace.some((c) => c.id === "card-extra-merge"), "Replace removes extra item");
+        assert(afterReplace.length === payload.data.cards.length, "Replace restores exact count");
+      });
+
+      const failed = results.filter((r) => !r.passed);
+      const summary = {
+        total: results.length,
+        passed: results.length - failed.length,
+        failed: failed.length,
+        results,
+      };
+      document.getElementById("test-result").textContent = JSON.stringify(summary, null, 2);
+      document.title = failed.length === 0 ? "TESTS_PASS" : "TESTS_FAIL";
+      if (new URLSearchParams(location.search).get("report") === "1") {
+        await fetch("/__test_result", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(summary),
+        });
+      }
+    }
+
+    runAll().catch(async (err) => {
+      const payload = { total: 0, passed: 0, failed: 1, fatal: err.message || String(err) };
+      document.getElementById("test-result").textContent = JSON.stringify(payload, null, 2);
+      document.title = "TESTS_FAIL";
+      if (new URLSearchParams(location.search).get("report") === "1") {
+        await fetch("/__test_result", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      }
+    });
+  </script>
+</body>
+</html>

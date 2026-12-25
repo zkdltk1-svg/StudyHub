@@ -1,0 +1,145 @@
+"""Automated tests for StudyHub Offline PWA (server, manifest, SW cache, and headless browser ES module suite)."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+import serve
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+EDGE_PATHS = [
+    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+]
+
+
+def find_edge() -> Path | None:
+    for p in EDGE_PATHS:
+        if p.exists():
+            return p
+    return None
+
+
+class StudyHubServerAndPwaTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.report_event = threading.Event()
+        cls.report_payload: dict | None = None
+
+        class TestHandler(serve.StudyHubRequestHandler):
+            def do_POST(self) -> None:
+                if self.path == "/__test_result":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(length).decode("utf-8")
+                    cls.report_payload = json.loads(body)
+                    cls.report_event.set()
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                self.send_error(404)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        import functools
+        handler = functools.partial(TestHandler, directory=str(ROOT_DIR))
+        cls.server = serve.ReusableTCPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_index_and_mime_types(self) -> None:
+        checks = [
+            ("/index.html", "text/html"),
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/app/js/app.mjs", "application/javascript"),
+            ("/app/js/srs.mjs", "application/javascript"),
+            ("/app/css/style.css", "text/css"),
+            ("/app/assets/icon.svg", "image/svg+xml"),
+        ]
+        for path, expected_mime in checks:
+            with urllib.request.urlopen(f"{self.base_url}{path}") as resp:
+                self.assertEqual(resp.status, 200, f"HTTP 200 expected for {path}")
+                content_type = resp.headers.get("Content-Type", "")
+                self.assertIn(expected_mime, content_type, f"MIME mismatch for {path}: {content_type}")
+
+    def test_manifest_json_valid(self) -> None:
+        manifest_path = ROOT_DIR / "manifest.webmanifest"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["short_name"], "StudyHub")
+        self.assertEqual(data["display"], "standalone")
+        self.assertTrue(data["icons"], "At least one icon required")
+        for icon in data["icons"]:
+            icon_rel = icon["src"].lstrip("./")
+            self.assertTrue((ROOT_DIR / icon_rel).exists(), f"Missing icon: {icon_rel}")
+
+    def test_service_worker_precache_assets_exist_and_serve(self) -> None:
+        sw_text = (ROOT_DIR / "sw.js").read_text(encoding="utf-8")
+        match = re.search(r"PRECACHE_ASSETS\s*=\s*\[(.*?)\];", sw_text, re.S)
+        self.assertIsNotNone(match, "PRECACHE_ASSETS array not found in sw.js")
+        assets = re.findall(r'"([^"]+)"', match.group(1))
+        self.assertGreaterEqual(len(assets), 10, "Expected at least 10 precache assets")
+        for asset in assets:
+            url_path = "/" + asset.lstrip("./")
+            with urllib.request.urlopen(f"{self.base_url}{url_path}") as resp:
+                self.assertEqual(resp.status, 200, f"Precache asset failed to serve: {asset}")
+
+    def test_browser_es_module_suite_via_headless_edge(self) -> None:
+        edge = find_edge()
+        if edge is None:
+            self.skipTest("Microsoft Edge not found for headless browser ES module tests")
+
+        self.__class__.report_event.clear()
+        self.__class__.report_payload = None
+        url = f"{self.base_url}/tests/test_runner.html?report=1"
+        user_data_dir = tempfile.mkdtemp(prefix="studyhub_edge_test_")
+        proc = subprocess.Popen(
+            [
+                str(edge),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                f"--user-data-dir={user_data_dir}",
+                url,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            finished = self.__class__.report_event.wait(timeout=20)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            shutil.rmtree(user_data_dir, ignore_errors=True)
+
+        self.assertTrue(finished, "Timed out waiting for headless Edge ES module test report")
+        summary = self.__class__.report_payload
+        self.assertIsNotNone(summary, "No test report payload received")
+        self.assertEqual(
+            summary.get("failed"),
+            0,
+            f"Browser JS tests failed:\n{json.dumps(summary, ensure_ascii=False, indent=2)}",
+        )
+        self.assertGreaterEqual(summary.get("passed", 0), 6, "Expected at least 6 passing browser test suites")
+
+
+if __name__ == "__main__":
+    unittest.main()

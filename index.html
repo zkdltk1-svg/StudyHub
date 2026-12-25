@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#2563eb">
+  <meta name="description" content="교재 뷰어 + 기출 CBT/오답노트 + SM-2 망각곡선 암기카드 + 학습 통계 오프라인 통합 학습 허브 PWA">
+  <title>StudyHub — 오프라인 통합 학습 허브</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./app/assets/icon.svg">
+  <link rel="stylesheet" href="./app/css/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="주 탐색 메뉴">
+      <div class="brand">
+        <img src="./app/assets/icon.svg" alt="StudyHub 아이콘" class="brand-icon">
+        <div>
+          <h1 class="brand-title">StudyHub</h1>
+          <span class="brand-sub">Offline Learning Hub</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="main-nav">
+        <button class="nav-btn active" data-tab="dashboard" type="button">
+          <span class="nav-icon">📊</span><span>대시보드</span>
+        </button>
+        <button class="nav-btn" data-tab="textbooks" type="button">
+          <span class="nav-icon">📚</span><span>교재 뷰어</span>
+        </button>
+        <button class="nav-btn" data-tab="cbt" type="button">
+          <span class="nav-icon">📝</span><span>기출 CBT · 오답</span>
+        </button>
+        <button class="nav-btn" data-tab="srs" type="button">
+          <span class="nav-icon">🧠</span><span>SRS 암기카드</span>
+          <span class="nav-badge" id="nav-due-badge">0</span>
+        </button>
+        <button class="nav-btn" data-tab="stats" type="button">
+          <span class="nav-icon">💾</span><span>통계 · 백업</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="offline-pill" id="offline-status">오프라인 준비됨</div>
+        <button class="btn btn-ghost btn-sm" id="theme-toggle-btn" type="button">☀️ 라이트 모드</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h2 id="view-title">학습 대시보드</h2>
+          <p id="view-subtitle" class="muted">교재 · 기출 CBT · SM-2 망각곡선 복습을 오프라인으로 통합 관리합니다.</p>
+        </div>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+
+      <section id="view-root" class="view-root" aria-live="polite">
+        <div class="loading-box">로컬 데이터베이스(IndexedDB)를 불러오는 중...</div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="assertive"></div>
+  <script type="module" src="./app/js/app.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "name": "StudyHub — 오프라인 통합 학습 허브",
+  "short_name": "StudyHub",
+  "description": "교재 뷰어 + 기출 CBT/오답노트 + SM-2 망각곡선 암기카드 + 학습 통계 오프라인 PWA",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#2563eb",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "./app/assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
