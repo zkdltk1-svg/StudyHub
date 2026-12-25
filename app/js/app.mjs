@@ -39,7 +39,13 @@ const state = {
   tbQuery: "",
   selectedTbId: null,
   showNewTbForm: false,
+  showScanImportForm: false,
+  scanImportFolder: "",
+  scanImportTitle: "",
+  scanImportPerChapter: 50,
+  scanImporting: false,
   localScanBooks: [],
+  browserScanBooks: [],
   scanPageIdx: 0,
   scanSpread: false,
   scanZoom: 100,
@@ -133,12 +139,19 @@ async function fetchLocalScanBooks() {
   }
 }
 
-function mergeScanBooksIntoTextbooks(dbTextbooks, scanBooks) {
+function getFolderBasename(folderPath) {
+  const normalized = String(folderPath || "").replace(/[\\/]+$/, "");
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || "";
+}
+
+function mergeScanBooksIntoTextbooks(dbTextbooks, localScanBooks = [], browserScanBooks = []) {
+  const allScanBooks = [...(localScanBooks || []), ...(browserScanBooks || [])];
   const byId = new Map(dbTextbooks.map((t) => [t.id, t]));
-  const merged = [...dbTextbooks.filter((t) => !t.isScanBookMeta)];
+  const merged = [...dbTextbooks.filter((t) => !t.isScanBookMeta && !t.isScanBook)];
   let baseOrder = merged.length;
 
-  for (const book of scanBooks) {
+  for (const book of allScanBooks) {
     for (const ch of book.chapters || []) {
       const saved = byId.get(ch.id) || {};
       baseOrder += 1;
@@ -157,6 +170,7 @@ function mergeScanBooksIntoTextbooks(dbTextbooks, scanBooks) {
         lastPageIndex: typeof saved.lastPageIndex === "number" ? saved.lastPageIndex : 0,
         updatedAt: saved.updatedAt || book.importedAt || new Date().toISOString(),
         isScanBook: true,
+        isBrowserScanBook: Boolean(book.isBrowserBook),
         scanBookId: book.id,
         scanPages: ch.pages || [],
         startPage: ch.startPage,
@@ -195,7 +209,11 @@ async function saveTextbookRecord(tb) {
 async function reloadData() {
   const snapshot = await getAllDataSnapshot();
   state.localScanBooks = await fetchLocalScanBooks();
-  snapshot.textbooks = mergeScanBooksIntoTextbooks(snapshot.textbooks, state.localScanBooks);
+  snapshot.textbooks = mergeScanBooksIntoTextbooks(
+    snapshot.textbooks,
+    state.localScanBooks,
+    state.browserScanBooks
+  );
   state.data = snapshot;
   const savedPrefs = state.data.settings.find((s) => s.key === "prefs");
   if (savedPrefs) {
@@ -323,6 +341,7 @@ function renderTextbooks() {
   viewSubtitle.textContent = "마크다운 이론 · 스캔 이미지 · 하이라이트 · 본문에서 바로 SRS 카드 생성";
   topbarActions.innerHTML = `
     <button class="btn btn-primary" id="toggle-new-tb-btn" type="button">${state.showNewTbForm ? "닫기" : "+ 새 챕터 추가"}</button>
+    <button class="btn btn-primary" id="toggle-scan-import-btn" type="button">${state.showScanImportForm ? "닫기" : "📂 스캔 교재 폴더 추가"}</button>
   `;
 
   const subjects = [...new Set(state.data.textbooks.map((t) => t.subject))];
@@ -350,6 +369,82 @@ function renderTextbooks() {
           <button class="btn btn-primary" type="submit">저장</button>
         </div>
       </form>
+    `
+        : ""
+    }
+
+    ${
+      state.showScanImportForm
+        ? `
+      <div class="card form-grid" id="scan-import-panel">
+        <h3 style="margin:0">📂 스캔 교재 폴더 추가 및 관리</h3>
+
+        <form class="form-grid" id="scan-import-form">
+          <div>
+            <strong>1. 로컬 서버 제로카피 등록</strong>
+            <span class="muted"> (serve.py 실행 시 권장 · 대용량 1,000p+ 즉시 등록)</span>
+          </div>
+          <div class="field">
+            <label for="scan-folder-input">스캔 이미지 폴더 경로</label>
+            <div class="form-row">
+              <input class="input" id="scan-folder-input" value="${escapeHtml(state.scanImportFolder)}" placeholder="예: D:\\Books\\전기기사_필기" style="flex:1" required>
+              <button class="btn" id="pick-scan-folder-btn" type="button" ${state.scanImporting ? "disabled" : ""}>📁 폴더 찾아보기</button>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="scan-title-input">교재 제목</label>
+              <input class="input" id="scan-title-input" value="${escapeHtml(state.scanImportTitle)}" placeholder="비워두면 폴더 이름으로 자동 설정">
+            </div>
+            <div class="field">
+              <label for="scan-per-ch-input">챕터당 페이지 수</label>
+              <input class="input" id="scan-per-ch-input" type="number" min="1" max="500" value="${Number(state.scanImportPerChapter) || 50}">
+            </div>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-primary" id="submit-scan-import-btn" type="submit" ${state.scanImporting ? "disabled" : ""}>${state.scanImporting ? "등록 중..." : "스캔 교재 등록"}</button>
+          </div>
+        </form>
+
+        <hr style="border-color:var(--border);width:100%">
+
+        <div class="form-grid">
+          <div>
+            <strong>2. 브라우저 직접 폴더 열기</strong>
+            <span class="muted"> (GitHub Pages / 서버 없이 바로 보기)</span>
+          </div>
+          <div class="field">
+            <label for="browser-scan-dir-input">이미지 폴더 선택 (브라우저 메모리에서 즉시 열람)</label>
+            <input type="file" id="browser-scan-dir-input" webkitdirectory multiple accept="image/*" class="input">
+          </div>
+        </div>
+
+        <hr style="border-color:var(--border);width:100%">
+
+        <div class="form-grid">
+          <div>
+            <strong>3. 등록된 로컬 스캔 교재 관리</strong>
+            <span class="muted"> (목록에서 제거해도 디스크의 원본 이미지 파일은 삭제되지 않습니다)</span>
+          </div>
+          ${
+            state.localScanBooks.length === 0
+              ? `<div class="muted">등록된 로컬 스캔 교재가 없습니다.</div>`
+              : state.localScanBooks
+                  .map(
+                    (book) => `
+              <div class="form-row" style="justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:8px">
+                <div>
+                  <strong>${escapeHtml(book.title)}</strong>
+                  <span class="tag">${Number(book.totalPages || 0)}페이지</span>
+                </div>
+                <button class="btn btn-sm btn-danger" data-delete-scan-book="${escapeHtml(book.id)}" type="button">목록에서 제거</button>
+              </div>
+            `
+                  )
+                  .join("")
+          }
+        </div>
+      </div>
     `
         : ""
     }
@@ -499,6 +594,207 @@ function renderTextbooks() {
   document.getElementById("toggle-new-tb-btn")?.addEventListener("click", () => {
     state.showNewTbForm = !state.showNewTbForm;
     render();
+  });
+
+  document.getElementById("toggle-scan-import-btn")?.addEventListener("click", () => {
+    state.showScanImportForm = !state.showScanImportForm;
+    render();
+  });
+
+  document.getElementById("scan-folder-input")?.addEventListener("input", (e) => {
+    state.scanImportFolder = e.target.value;
+  });
+
+  document.getElementById("scan-title-input")?.addEventListener("input", (e) => {
+    state.scanImportTitle = e.target.value;
+  });
+
+  document.getElementById("scan-per-ch-input")?.addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    if (Number.isFinite(val) && val >= 1) {
+      state.scanImportPerChapter = Math.min(500, Math.floor(val));
+    }
+  });
+
+  document.getElementById("pick-scan-folder-btn")?.addEventListener("click", async () => {
+    try {
+      const resp = await fetch("./api/local-books/pick-folder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        toast(data?.error || `폴더 선택기를 열 수 없습니다. (HTTP ${resp.status})`, "error");
+        return;
+      }
+      if (data?.folder) {
+        state.scanImportFolder = String(data.folder);
+        if (!state.scanImportTitle.trim()) {
+          state.scanImportTitle = getFolderBasename(state.scanImportFolder);
+        }
+        render();
+      }
+    } catch (err) {
+      toast(`폴더 찾아보기 실패: ${err.message}`, "error");
+    }
+  });
+
+  document.getElementById("scan-import-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (state.scanImporting) return;
+    const folder = state.scanImportFolder.trim();
+    const title = state.scanImportTitle.trim() || getFolderBasename(folder);
+    const pagesPerChapter = Math.max(1, Math.min(500, Number(state.scanImportPerChapter) || 50));
+    if (!folder) {
+      toast("스캔 이미지 폴더 경로를 입력해 주세요.", "error");
+      return;
+    }
+
+    state.scanImporting = true;
+    render();
+    try {
+      const resp = await fetch("./api/local-books/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder, title, pagesPerChapter }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error || data?.message || `서버 오류 (${resp.status})`);
+      }
+      const book = data?.book || data;
+      await reloadData();
+      if (book?.title) {
+        state.tbSubject = book.title;
+      }
+      const firstChapterId =
+        book?.chapters?.[0]?.id ||
+        state.data.textbooks.find(
+          (t) => (book?.id && t.scanBookId === book.id) || (book?.title && t.subject === book.title)
+        )?.id ||
+        null;
+      if (firstChapterId) {
+        state.selectedTbId = firstChapterId;
+        state.scanPageIdx = 0;
+      }
+      state.showScanImportForm = false;
+      state.scanImportFolder = "";
+      state.scanImportTitle = "";
+      toast(`"${book?.title || title}" 스캔 교재가 등록되었습니다.`, "success");
+    } catch (err) {
+      toast(`스캔 교재 등록 실패: ${err.message}`, "error");
+    } finally {
+      state.scanImporting = false;
+      render();
+    }
+  });
+
+  document.getElementById("browser-scan-dir-input")?.addEventListener("change", (e) => {
+    const files = Array.from(e.target.files || []);
+    const imageFiles = files.filter(
+      (f) =>
+        (f.type && f.type.startsWith("image/")) ||
+        /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name || "")
+    );
+    if (imageFiles.length === 0) {
+      toast("선택한 폴더에 이미지 파일이 없습니다.", "error");
+      return;
+    }
+
+    imageFiles.sort((a, b) =>
+      (a.webkitRelativePath || a.name).localeCompare(
+        b.webkitRelativePath || b.name,
+        undefined,
+        { numeric: true, sensitivity: "base" }
+      )
+    );
+
+    const firstRel = imageFiles[0].webkitRelativePath || "";
+    const folderName = firstRel.includes("/")
+      ? firstRel.split("/")[0]
+      : state.scanImportTitle.trim() || "브라우저 스캔 교재";
+    const pagesPerChapter = Math.max(1, Math.min(500, Number(state.scanImportPerChapter) || 50));
+    const bookId = uid("browser-scan");
+    const chapters = [];
+
+    for (let i = 0; i < imageFiles.length; i += pagesPerChapter) {
+      const chunk = imageFiles.slice(i, i + pagesPerChapter);
+      const startPage = i + 1;
+      const endPage = i + chunk.length;
+      const chOrder = chapters.length + 1;
+      chapters.push({
+        id: `${bookId}-ch-${chOrder}`,
+        title: `${folderName} (p.${startPage}–${endPage})`,
+        order: chOrder,
+        startPage,
+        endPage,
+        pages: chunk.map((file, idx) => ({
+          pageNum: startPage + idx,
+          name: file.name,
+          relPath: file.webkitRelativePath || file.name,
+          url: URL.createObjectURL(file),
+        })),
+      });
+    }
+
+    const browserBook = {
+      id: bookId,
+      title: folderName,
+      totalPages: imageFiles.length,
+      importedAt: new Date().toISOString(),
+      isBrowserBook: true,
+      chapters,
+    };
+
+    state.browserScanBooks.push(browserBook);
+    state.data.textbooks = mergeScanBooksIntoTextbooks(
+      state.data.textbooks,
+      state.localScanBooks,
+      state.browserScanBooks
+    );
+    state.tbSubject = folderName;
+    state.selectedTbId = chapters[0]?.id || null;
+    state.scanPageIdx = 0;
+    state.showScanImportForm = false;
+    toast(`"${folderName}" (${imageFiles.length}페이지)를 브라우저에서 열었습니다.`, "success");
+    render();
+  });
+
+  document.querySelectorAll("[data-delete-scan-book]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.deleteScanBook;
+      if (!id) return;
+      try {
+        const resp = await fetch("./api/local-books/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data?.error || data?.message || `서버 오류 (${resp.status})`);
+        }
+        await reloadData();
+        if (
+          state.selectedTbId &&
+          !state.data.textbooks.some((t) => t.id === state.selectedTbId)
+        ) {
+          state.selectedTbId = state.data.textbooks[0]?.id || null;
+          state.scanPageIdx = 0;
+        }
+        if (
+          state.tbSubject !== "ALL" &&
+          !state.data.textbooks.some((t) => t.subject === state.tbSubject)
+        ) {
+          state.tbSubject = "ALL";
+        }
+        toast("로컬 스캔 교재를 목록에서 제거했습니다. (원본 이미지 유지)", "info");
+        render();
+      } catch (err) {
+        toast(`목록 제거 실패: ${err.message}`, "error");
+      }
+    });
   });
 
   document.getElementById("new-tb-form")?.addEventListener("submit", async (e) => {

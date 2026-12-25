@@ -194,6 +194,95 @@ class StudyHubServerAndPwaTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
 
+    def test_local_books_import_and_delete_post_apis(self) -> None:
+        tmp_root = Path(tempfile.mkdtemp(prefix="studyhub_post_api_test_"))
+        try:
+            scan_dir = tmp_root / "scan_book"
+            scan_dir.mkdir()
+            dummy_jpg = b"\xff\xd8\xff\xd9"
+            expected_files = ["1.jpg", "2.jpg", "10.jpg"]
+            for name in expected_files:
+                (scan_dir / name).write_bytes(dummy_jpg)
+
+            reg_path = tmp_root / "local_books.json"
+
+            srv = serve.create_server("127.0.0.1", 0, ROOT_DIR, registry_path=reg_path)
+            port = srv.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def post_json(path: str, payload: dict) -> tuple[int, dict]:
+                    data = json.dumps(payload).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{base}{path}",
+                        data=data,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        raw = err.read().decode("utf-8", errors="replace")
+                        try:
+                            return err.code, json.loads(raw)
+                        except json.JSONDecodeError:
+                            return err.code, {"raw": raw}
+
+                # 1. Import valid folder via POST /api/local-books/import
+                status, import_resp = post_json(
+                    "/api/local-books/import",
+                    {"folder": str(scan_dir), "title": "UI 임포트 테스트", "pagesPerChapter": 2},
+                )
+                self.assertEqual(status, 200)
+                self.assertIs(import_resp.get("ok"), True)
+                book = import_resp["book"]
+                self.assertEqual(book["totalPages"], 3)
+                book_id = book["id"]
+
+                with urllib.request.urlopen(f"{base}/api/local-books") as resp:
+                    self.assertEqual(resp.status, 200)
+                    books_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(books_data["books"]), 1)
+                self.assertEqual(books_data["books"][0]["id"], book_id)
+                self.assertEqual(books_data["books"][0]["title"], "UI 임포트 테스트")
+                self.assertEqual(books_data["books"][0]["totalPages"], 3)
+
+                # 2. Import non-existent folder -> HTTP 400 and ok is False
+                missing_dir = tmp_root / "nonexistent_folder"
+                bad_status, bad_resp = post_json(
+                    "/api/local-books/import",
+                    {"folder": str(missing_dir), "title": "없는 폴더"},
+                )
+                self.assertEqual(bad_status, 400)
+                self.assertIs(bad_resp.get("ok"), False)
+
+                # 3. Delete imported book via POST /api/local-books/delete
+                del_status, del_resp = post_json(
+                    "/api/local-books/delete",
+                    {"id": book_id},
+                )
+                self.assertEqual(del_status, 200)
+                self.assertIs(del_resp.get("ok"), True)
+                self.assertIs(del_resp.get("deleted"), True)
+
+                with urllib.request.urlopen(f"{base}/api/local-books") as resp:
+                    self.assertEqual(resp.status, 200)
+                    after_del = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(after_del, {"books": []})
+
+                # 4. Verify original .jpg files on disk remain untouched
+                for name in expected_files:
+                    file_path = scan_dir / name
+                    self.assertTrue(file_path.exists(), f"Original file should still exist: {name}")
+                    self.assertEqual(file_path.read_bytes(), dummy_jpg)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
