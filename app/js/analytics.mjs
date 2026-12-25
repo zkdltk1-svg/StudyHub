@@ -172,6 +172,9 @@ export function computeDashboardSummary(
       ? 0
       : Math.round(
           tbList.reduce((sum, tb) => {
+            if (typeof tb?.readProgress === "number" && Number.isFinite(tb.readProgress)) {
+              return sum + tb.readProgress;
+            }
             if (typeof tb?.progress === "number" && Number.isFinite(tb.progress)) {
               return sum + tb.progress;
             }

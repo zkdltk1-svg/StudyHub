@@ -38,7 +38,7 @@
     }
 
     async function runAll() {
-      await test("sample-data structure", () => {
+      await test("sample-data structure & cross-module schema compatibility (P0/P1 regression)", () => {
         assert(SAMPLE_VERSION === 1, "SAMPLE_VERSION should be 1");
         const data = getSampleData();
         assert(data.textbooks.length >= 3, "At least 3 textbooks");
@@ -46,6 +46,20 @@
         assert(data.cards.length >= 12, "At least 12 cards");
         assert(data.studyLogs.length >= 5, "At least 5 study logs");
         assert(data.settings.some((s) => s.key === "prefs"), "Default prefs present");
+
+        // Regression for P0: textbook bookmarks must have label & createdAt
+        for (const tb of data.textbooks) {
+          for (const bm of tb.bookmarks || []) {
+            assert(typeof bm === "object" && typeof bm.label === "string" && typeof bm.createdAt === "string", "Bookmark must be structured object with label & createdAt");
+          }
+        }
+
+        // Regression for P1: seeded studyLogs & readProgress must drive Dashboard KPIs
+        const dash = computeDashboardSummary(data);
+        assert(dash.avgReadProgress === 50, `Expected avgReadProgress 50, got ${dash.avgReadProgress}`);
+        assert(dash.streak.currentStreak === 5, `Expected 5-day seeded streak, got ${dash.streak.currentStreak}`);
+        assert(dash.streak.studiedToday === true, "Seeded studyLogs should mark today as studied");
+        assert(dash.dailyActivity.some((d) => d.totalCount > 0), "7-day activity should be non-zero");
       });
 
       await test("srs SM-2 scheduling & validation", () => {

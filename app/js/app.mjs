@@ -54,6 +54,7 @@ const state = {
   srsFlipped: false,
   srsShowHint: false,
   showNewCardForm: false,
+  backupStatusMsg: "",
 };
 
 const viewRoot = document.getElementById("view-root");
@@ -232,7 +233,10 @@ function renderDashboard() {
     </div>
   `;
 
-  document.getElementById("quick-srs-btn")?.addEventListener("click", () => setTab("srs"));
+  document.getElementById("quick-srs-btn")?.addEventListener("click", () => {
+    rebuildSrsQueue();
+    setTab("srs");
+  });
   document.getElementById("quick-cbt-btn")?.addEventListener("click", () => setTab("cbt"));
 }
 
@@ -359,7 +363,11 @@ function renderTextbooks() {
             ${
               (activeTb.bookmarks || []).length > 0
                 ? `<div><strong>북마크 (${activeTb.bookmarks.length})</strong><ul>${activeTb.bookmarks
-                    .map((b) => `<li>${escapeHtml(b.label)} <span class="muted">(${escapeHtml(b.createdAt.slice(0, 10))})</span></li>`)
+                    .map((b) => {
+                      const label = typeof b === "string" ? b : (b?.label ?? "");
+                      const dateStr = typeof b === "object" && b?.createdAt ? String(b.createdAt).slice(0, 10) : "";
+                      return `<li>${escapeHtml(label)}${dateStr ? ` <span class="muted">(${escapeHtml(dateStr)})</span>` : ""}</li>`;
+                    })
                     .join("")}</ul></div>`
                 : ""
             }
@@ -409,8 +417,14 @@ function renderTextbooks() {
   });
 
   document.getElementById("tb-search-input")?.addEventListener("input", (e) => {
+    const pos = e.target.selectionStart ?? e.target.value.length;
     state.tbQuery = e.target.value;
     render();
+    const nextInput = document.getElementById("tb-search-input");
+    if (nextInput) {
+      nextInput.focus();
+      nextInput.setSelectionRange(pos, pos);
+    }
   });
 
   document.querySelectorAll("[data-tb-id]").forEach((el) => {
@@ -617,10 +631,18 @@ function renderCbt() {
     });
 
     document.getElementById("send-all-wrong-srs-btn")?.addEventListener("click", async () => {
-      const newCards = result.wrongQuestions.map((wq) => createSrsCardFromQuestion(wq));
-      await putMany("cards", newCards);
-      await reloadData();
-      toast(`오답 ${newCards.length}문항이 SRS 암기카드로 등록되었습니다!`, "success");
+      const existingIds = new Set(state.data.cards.map((c) => c.id));
+      const newCards = result.wrongQuestions
+        .map((wq) => createSrsCardFromQuestion(wq))
+        .filter((c) => !existingIds.has(c.id));
+      if (newCards.length > 0) {
+        await putMany("cards", newCards);
+        await reloadData();
+        rebuildSrsQueue();
+        toast(`신규 오답 ${newCards.length}문항이 SRS 암기카드로 등록되었습니다!`, "success");
+      } else {
+        toast("모든 오답 문항이 이미 SRS 카드에 등록되어 있습니다.", "info");
+      }
     });
 
     document.querySelectorAll("[data-to-srs-qid]").forEach((btn) => {
@@ -628,8 +650,13 @@ function renderCbt() {
         const q = state.examSession.questions.find((item) => item.id === btn.dataset.toSrsQid);
         if (!q) return;
         const card = createSrsCardFromQuestion(q);
+        if (state.data.cards.some((c) => c.id === card.id)) {
+          toast("이미 SRS 카드에 등록된 문항입니다 (기존 복습 진도 보존).", "info");
+          return;
+        }
         await putItem("cards", card);
         await reloadData();
+        rebuildSrsQueue();
         toast("SRS 암기카드로 등록되었습니다!", "success");
       });
     });
@@ -1015,7 +1042,7 @@ function renderStatsAndBackup() {
           <label>백업 JSON 파일 선택</label>
           <input type="file" id="import-backup-input" accept="application/json,.json" class="input">
         </div>
-        <div id="backup-status-msg" class="muted"></div>
+        <div id="backup-status-msg" class="muted">${escapeHtml(state.backupStatusMsg)}</div>
       </div>
     </div>
 
@@ -1059,7 +1086,7 @@ function renderStatsAndBackup() {
       }
       await reloadData();
       rebuildSrsQueue();
-      statusEl.textContent = `복원 완료 (${mode}): 교재 ${res.restoredCounts.textbooks}, 문항 ${res.restoredCounts.questions}, 카드 ${res.restoredCounts.cards}`;
+      state.backupStatusMsg = `복원 완료 (${mode}): 교재 ${res.restoredCounts.textbooks}, 문항 ${res.restoredCounts.questions}, 카드 ${res.restoredCounts.cards}`;
       toast("백업 데이터를 성공적으로 복원했습니다!", "success");
       render();
     } catch (err) {
